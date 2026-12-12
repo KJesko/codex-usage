@@ -1,16 +1,14 @@
 # Runs in memory on the selected SSH host, after the shared reader definitions.
 # No remote installs, cache files, credentials, messages or tool outputs.
+import os
+
+
 def collect_remote(request):
     root = Path(request.get('path') or os.environ.get('CODEX_HOME') or '~/.codex').expanduser().resolve()
     if not root.is_dir():
         raise ValueError('Codex directory does not exist: ' + str(root))
     metadata, issues = read_metadata(root)
-    paths = {str(p.resolve()) for folder in ('sessions', 'archived_sessions')
-             for p in (root / folder).rglob('*.jsonl')}
-    for item in metadata.values():
-        path = item.get('rollout_path')
-        if path and Path(path).suffix == '.jsonl' and Path(path).is_file():
-            paths.add(str(Path(path).resolve()))
+    paths = set(log_paths(root, metadata))
     projects = {}
     def project(cwd):
         if cwd not in projects:
@@ -25,8 +23,7 @@ def collect_remote(request):
     for name in sorted(paths):
         try:
             path = Path(name)
-            stat = path.stat()
-            signature = [stat.st_size, stat.st_mtime_ns, CACHE_VERSION]
+            signature = list(log_signature(path))
             entry = {'signature': signature}
             if known.get(name) != signature:
                 data = read_log(path)

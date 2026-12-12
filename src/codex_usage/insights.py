@@ -1,7 +1,7 @@
 """Comparable calendar windows and additive project/model attribution."""
 from datetime import datetime, timedelta
 
-from .reader import utc_time
+from .log_reader import utc_time
 
 
 def comparison(events, start, end, zone, now, cutoff, period, earliest):

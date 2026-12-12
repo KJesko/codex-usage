@@ -8,8 +8,8 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
-from uuid import uuid4
+
+from .snapshots import merge_snapshot, read_snapshot, snapshot_path, write_snapshot
 
 
 def validate_remotes(values):
@@ -44,46 +44,15 @@ def validate_remotes(values):
     return result
 
 
-def read_snapshot(directory, remote):
-    path = Path(directory) / (remote['id'] + '.json')
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        return data if data.get('version') == 1 else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def collector_script(remote, previous):
     directory = Path(__file__).parent
     known = {name: row['signature'] for name, row in previous.get('files', {}).items()
              if row.get('data') and not row.get('retained')}
     request = json.dumps({'path': remote['path'], 'known': known})
     # Inputs are JSON data inside Python string literals, never shell syntax.
-    return (directory.joinpath('reader.py').read_text(encoding='utf-8') +
+    return (directory.joinpath('log_reader.py').read_text(encoding='utf-8') +
             '\nREQUEST = json.loads(' + repr(request) + ')\n' +
             directory.joinpath('remote_collector.txt').read_text(encoding='utf-8'))
-
-
-def merge_snapshot(reply, previous):
-    if reply.get('error'):
-        raise ValueError(reply['error'])
-    if reply.get('version') != 1 or not isinstance(reply.get('files'), dict) or not isinstance(reply.get('metadata'), dict):
-        raise ValueError('服务器返回了无法识别的用量数据')
-    files = {}
-    old = previous.get('files', {})
-    for name, row in reply['files'].items():
-        if 'data' in row:
-            files[name] = {**row, 'retained': False}
-        elif name in old and row['signature'] == old[name]['signature']:
-            files[name] = {**old[name], 'retained': False}
-        else:
-            raise ValueError('远程增量快照不完整，请重新同步')
-    for name, row in old.items():
-        if name not in files:
-            files[name] = {**row, 'retained': True}
-    return {**reply, 'files': files,
-            'metadata': {**previous.get('metadata', {}), **reply['metadata']},
-            'synced_at': datetime.now(timezone.utc).isoformat()}
 
 
 def fetch_remote(remote, previous, runner=subprocess.run):
@@ -105,7 +74,7 @@ def fetch_remote(remote, previous, runner=subprocess.run):
     except (ValueError, UnicodeDecodeError):
         error = completed.stderr.decode('utf-8', errors='replace').strip()[:600]
         raise ValueError(error or '服务器未返回用量；请确认已配置免密 SSH，且远程有 Python 3') from None
-    if completed.returncode and not reply.get('error'):
+    if completed.returncode and not (isinstance(reply, dict) and reply.get('error')):
         raise ValueError('远程采集未成功完成')
     return merge_snapshot(reply, previous)
 
@@ -118,14 +87,34 @@ class RemoteSync:
         self.states = {}
         self.threads = []
 
+    def _summary(self, remote, state):
+        # Status polling only needs three fields, never the full event history.
+        try:
+            stat = snapshot_path(self.directory, remote).stat()
+        except OSError:
+            state.pop('summary', None)
+            return {}
+        signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        cached = state.get('summary')
+        if cached and cached[0] == signature:
+            return cached[1]
+        saved = read_snapshot(self.directory, remote)
+        if not saved:
+            state.pop('summary', None)
+            return {}
+        summary = {k: saved.get(k) for k in ('synced_at', 'root')}
+        summary['files'] = len(saved['files'])
+        state['summary'] = (signature, summary)
+        return summary
+
     def statuses(self, remotes):
         with self.lock:
             result = []
             for remote in remotes:
-                saved = read_snapshot(self.directory, remote)
-                state = self.states.get(remote['id'], {})
+                state = self.states.setdefault(remote['id'], {})
+                saved = self._summary(remote, state)
                 result.append({**remote, 'synced_at': saved.get('synced_at'),
-                               'root': saved.get('root'), 'files': len(saved.get('files', {})),
+                               'root': saved.get('root'), 'files': saved.get('files', 0),
                                'busy': state.get('busy', False), 'error': state.get('error', '')})
             return result
 
@@ -146,15 +135,15 @@ class RemoteSync:
     def _sync(self, remote):
         error = ''
         try:
-            previous = read_snapshot(self.directory, remote)
+            previous = read_snapshot(self.directory, remote, for_sync=True)
             result = fetch_remote(remote, previous)
-            self.directory.mkdir(parents=True, exist_ok=True)
-            temporary = self.directory / (remote['id'] + '.' + uuid4().hex + '.tmp')
-            temporary.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
-            temporary.replace(self.directory / (remote['id'] + '.json'))
+            write_snapshot(self.directory, remote, result)
         except Exception as exc:
             error = str(exc)
         finally:
             with self.lock:
-                self.states[remote['id']].update(busy=False, error=error)
+                state = self.states[remote['id']]
+                if not error:
+                    state.pop('summary', None)
+                state.update(busy=False, error=error)
             self.on_change()

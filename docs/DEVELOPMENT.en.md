@@ -24,11 +24,13 @@ GitHub Actions tests Windows and Ubuntu with Python 3.10 and 3.12. Tests use syn
 
 ```text
 src/codex_usage/
-  reader.py                 Log discovery, parsing, deduplication and indexes
+  log_reader.py             Shared local and SSH log discovery, signatures and parsing
+  reader.py                 Local SQLite index, source merging and session deduplication
+  snapshots.py              Cache validation, SSH delta merging and atomic writes
   analytics.py / insights.py Aggregation, comparisons and growth attribution
   pricing.py / prices.json   Reference costs and bundled prices
   account.py / quota_*.py    Quota history, resets and alerts
-  remote.py                 SSH aggregation
+  remote.py                 SSH transport, scheduling and status
   app.py / desktop.py       HTTP service and desktop entry point
   static/                   Bilingual frontend
 tests/                      Python and JavaScript tests
@@ -37,6 +39,8 @@ packaging/                  Desktop entry point, dependencies and Windows builds
 docs/                       Guides, changelog and release verification
 .github/                    Workflows, contribution guide and security policy
 ```
+
+The SSH collector combines `log_reader.py`, the request data and `remote_collector.txt`. The shared parser uses only the Python standard library. The desktop build includes its source through `packaging/CodexUsage.spec`. Run `python -m unittest discover -s tests -p test_remote.py` to exercise the complete collector, incremental merges and recovery with synthetic logs in a temporary directory. This requires no SSH connection or HTTP server.
 
 ## Demo maintenance
 

@@ -870,6 +870,7 @@
   "天内的日期，结束日期不能晚于今天": " days; the end date must not be after today",
   "记录密度仅支持自动、每小时或每天": "Resolution must be automatic, hourly or daily",
   "服务器返回了无法识别的用量数据": "The server returned unrecognized usage data",
+  "无法读取本地快照，已保留原文件": "Could not read the local snapshot. The original file was preserved.",
   "该周期已无可用记录，请刷新列表": "No records remain for this cycle. Refresh the list",
   "账号服务请求失败，请稍后刷新。": "Account service request failed. Refresh later.",
   "账号连接已中断，正在等待重连。": "Account connection interrupted; waiting to reconnect.",

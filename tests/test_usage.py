@@ -10,11 +10,13 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from codex_usage.analytics import report
+from codex_usage import pricing
 from codex_usage.app import Application, export_csv, make_server, validate_settings
 from codex_usage.pricing import estimate
 from codex_usage.reader import UsageIndex, read_log, normalize_path
@@ -307,6 +309,35 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(r["summary"]["total"],330)
         self.assertEqual(r["coverage"]["retained_files"],1)
 
+    def test_invalid_cache_reparses_only_affected_log_and_skips_unrecoverable_copy(self):
+        write_log(self.root / "sessions" / "copy.jsonl", self.rows)
+        self.assertEqual(self.report()["coverage"]["changed_files"], 2)
+        for payload in ("broken", "null", "{}"):
+            with self.subTest(payload=payload):
+                with closing(sqlite3.connect(self.index.cache_path)) as db, db:
+                    db.execute("UPDATE files SET payload=? WHERE path LIKE '%copy.jsonl'", (payload,))
+                result = self.report()
+                self.assertEqual(result["summary"]["total"], 330)
+                self.assertEqual(result["coverage"]["changed_files"], 1)
+                self.assertEqual(self.report()["coverage"]["changed_files"], 0)
+        (self.root / "sessions" / "copy.jsonl").unlink()
+        with closing(sqlite3.connect(self.index.cache_path)) as db, db:
+            db.execute("UPDATE files SET payload='broken' WHERE path LIKE '%copy.jsonl'")
+        result = self.report()
+        self.assertEqual(result["summary"]["total"], 330)
+        self.assertEqual(result["coverage"]["retained_files"], 0)
+        self.assertTrue(any("copy.jsonl" in issue for issue in result["coverage"]["issues"]))
+
+    def test_nested_forks_compare_against_original_parent_history(self):
+        child = [header("child", "one"), *self.rows[1:],
+                 token("2026-10-13T12:00:00Z", usage(310, 140, 31, 7))]
+        grandchild = [header("grandchild", "child"), *child[1:],
+                      token("2026-10-13T13:00:00Z", usage(320, 140, 32, 7))]
+        write_log(self.root / "sessions" / "fork.jsonl", child)
+        write_log(self.root / "sessions" / "next.jsonl", grandchild)
+        self.assertEqual({s["id"]: s["total"] for s in self.report()["sessions"]},
+                         {"one": 330, "child": 11, "grandchild": 11})
+
     def test_model_unknown_is_not_zero_dollars(self):
         self.rows[1]=context('future-model')
         write_log(self.path,self.rows)
@@ -316,6 +347,69 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(r["pricing"]["unknown_models"],['future-model'])
         self.config['prices']={'future-model':dict(input=2,cached=1,write=2.5,output=10)}
         self.assertAlmostEqual(self.report()["summary"]["cost"],.00076)
+
+    def test_dashboard_uses_one_catalog_and_resolves_each_model_once(self):
+        app = Application(self.base / 'app', [self.root], 'UTC')
+        self.addCleanup(app.stop_collecting)
+        first = app.price_sync.catalog()
+        second = copy.deepcopy(first)
+        second['models']['gpt-6-astra']['input'] = 99
+        with patch.object(app.price_sync, 'catalog', side_effect=[first, second]) as catalog, \
+                patch.object(pricing, 'price_for', wraps=pricing.price_for) as resolve:
+            result = app.data({'since': '2026-10-12', 'until': '2026-10-12'})
+        self.assertEqual(result['pricing']['models'], {'gpt-6-astra': first['models']['gpt-6-astra']})
+        self.assertAlmostEqual(result['summary']['cost'], self.report()['summary']['cost'])
+        self.assertEqual(catalog.call_count, 1)
+        self.assertEqual(resolve.call_count, 1)
+
+    def test_dashboard_shares_snapshot_until_expiry_invalidation_or_refresh(self):
+        app = Application(self.base / 'app', [self.root], 'UTC')
+        self.addCleanup(app.stop_collecting)
+        with patch.object(app.index, 'snapshot', wraps=app.index.snapshot) as scan, \
+                patch('codex_usage.app.time.monotonic', return_value=100) as clock:
+            query = {'until': '2026-10-14'}
+            self.assertEqual(app.used_models(), {'gpt-6-astra'})
+            self.assertEqual(app.missing_prices(), set())
+            self.assertEqual(app.data(query)['summary']['total'], 330)
+            self.assertEqual(scan.call_count, 1)
+            clock.return_value += 15
+            app.used_models()
+            self.assertEqual(scan.call_count, 2)
+            scan.side_effect = OSError('temporary')
+            with self.assertRaises(OSError):
+                app.data({'refresh': '1'})
+            scan.side_effect = None
+            self.assertEqual(app.data(query)['summary']['total'], 330)
+            self.assertEqual(scan.call_count, 3)
+            app.remote_sync.on_change()
+            app.used_models()
+            self.assertEqual(scan.call_count, 4)
+            app.patch_settings({'usage_since': '2026-10-13'})
+            self.assertEqual(app.data(query)['summary']['total'], 0)
+            self.assertEqual(scan.call_count, 5)
+            app.patch_settings({'sources': [str(self.base / 'empty')]})
+            self.assertEqual(app.used_models(), set())
+
+    def test_dashboard_price_coverage_includes_hidden_and_long_context_usage(self):
+        write_log(self.path, [
+            header(), context('unknown-model'), token('2026-10-11T00:00:00Z', usage(10)),
+            context('partial'), token('2026-10-12T00:00:00Z', usage(110), usage(100)),
+            token('2026-10-13T00:00:00Z', usage(310, 40), usage(200, 40))])
+        app = Application(self.base / 'app', [self.root], 'UTC')
+        self.addCleanup(app.stop_collecting)
+        app.patch_settings({'usage_since': '2026-10-12'})
+        rate = dict(input=2, cached=1, write=None, output=10, long_context=100,
+                    long_rates=dict(input=4, cached=None, write=None, output=15))
+        app.price_sync.saved['models'] = {'partial': rate}
+        selected = app.data({'model': 'partial', 'until': '2026-10-12'})
+        self.assertAlmostEqual(selected['summary']['cost'], .0002)
+        self.assertEqual(selected['pricing']['unknown_models'], [])
+        self.assertEqual(selected['pricing']['missing_models'], ['partial', 'unknown-model'])
+        self.assertEqual(selected['pricing']['models'], {'partial': rate, 'unknown-model': {}})
+        self.assertEqual(app.missing_prices(), {'partial', 'unknown-model'})
+        all_dates = app.data({'until': '2026-10-13'})
+        self.assertEqual(all_dates['pricing']['unknown_models'], ['partial'])
+        self.assertEqual(all_dates['summary']['unpriced_tokens'], 200)
 
     def test_cache_write_reasoning_and_long_context_prices(self):
         e={"model":"gpt-6-astra","uncached":100000,"cached":100000,"write":100000,

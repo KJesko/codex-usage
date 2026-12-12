@@ -32,7 +32,7 @@ from .background_config import identity
 from .source_picker import browse_directory
 from .account_profile import AccountProfile
 from .browser_login import BrowserLogin
-from .pricing import estimate, price_for
+from .pricing import price_coverage
 from . import web_background
 from subprocess import TimeoutExpired
 
@@ -47,27 +47,25 @@ def local_mono_font(weight):
     return next((p / filename for p in directories if (p / filename).is_file()), None)
 
 
-class KeyedCache:
-    """Bounded thread-safe TTL cache."""
-    def __init__(self, ttl=15):
+class SnapshotCache:
+    """Share one scan across reports, price checks and background refreshes."""
+    def __init__(self, scan, ttl=15):
+        self.scan = scan
         self.ttl = ttl
         self._lock = threading.Lock()
-        self._store = {}
+        self._value = None
+        self._expires = 0
 
-    def get(self, key, builder, force=False):
+    def get(self, force=False):
         with self._lock:
-            hit = self._store.get(key)
-            if hit and not force and time.monotonic() - hit[1] < self.ttl:
-                return hit[0]
-            data = builder()
-            if len(self._store) >= 32:
-                self._store.clear()
-            self._store[key] = (data, time.monotonic())
-            return data
+            if force or self._value is None or time.monotonic() >= self._expires:
+                self._value = self.scan()
+                self._expires = time.monotonic() + self.ttl
+            return self._value
 
     def clear(self):
         with self._lock:
-            self._store.clear()
+            self._value = None
 
 
 def validate_settings(value):
@@ -143,7 +141,8 @@ class Application:
             saved["timezone_mode"] = "manual"
             saved["timezone"] = timezone_name
         self.config = validate_settings(saved)
-        self.cache = KeyedCache()
+        # Changing sources replaces the index. Resolve it at scan time.
+        self.cache = SnapshotCache(lambda: self.index.snapshot())
         self.remote_sync = RemoteSync(self.data_dir / 'remote', self.cache.clear)
         self.account_quota = AccountQuota(history_path=self.data_dir / 'quota-history.sqlite',
                                           timezone_name=self.config['timezone'])
@@ -198,7 +197,7 @@ class Application:
                 try:
                     with self.lock:
                         self.remote_sync.request(self.config['remotes'])
-                        self.cache.get('snapshot', self.index.snapshot, force=True)
+                        self.cache.get(force=True)
                         self.collection.update(last_scan=datetime.now(timezone.utc).isoformat(), problem=None)
                     self.price_sync.start()
                 except Exception:
@@ -209,15 +208,14 @@ class Application:
 
     def used_models(self):
         with self.lock:
-            snapshot = self.cache.get("snapshot", self.index.snapshot)
+            snapshot = self.cache.get()
             return {e["model"] for e in snapshot["events"]}
 
     def missing_prices(self):
         with self.lock:
-            snapshot = self.cache.get("snapshot", self.index.snapshot)
-            catalog = self.price_sync.catalog()
-            return {e["model"] for e in snapshot["events"]
-                    if estimate(e, self.config.get("prices"), catalog)["cost"] is None}
+            snapshot = self.cache.get()
+            _, missing = price_coverage(snapshot["events"], self.config["prices"], self.price_sync.catalog())
+            return missing
 
     def collection_status(self):
         return {**self.collection, 'running': bool(self.collector_thread and self.collector_thread.is_alive()
@@ -248,16 +246,14 @@ class Application:
     def data(self, query):
         with self.lock:
             self.remote_sync.request(self.config['remotes'])
-            snapshot = self.cache.get("snapshot", self.index.snapshot, force=query.get("refresh") == "1")
+            snapshot = self.cache.get(force=query.get("refresh") == "1")
             if query.get("refresh") == "1":
                 self.collection.update(last_scan=datetime.now(timezone.utc).isoformat(), problem=None)
-            result = report(snapshot, query, {**self.config, "_catalog":self.price_sync.catalog()})
-            result["pricing"]["sync"] = self.price_sync.status()
-            catalog = self.price_sync.catalog()
-            used = sorted({e["model"] for e in snapshot["events"]})
-            result["pricing"]["models"] = {name:price_for(name, self.config.get("prices"), catalog) or {} for name in used}
-            result["pricing"]["missing_models"] = sorted({e["model"] for e in snapshot["events"]
-                if estimate(e, self.config.get("prices"), catalog)["cost"] is None})
+            catalog, sync = self.price_sync.snapshot()
+            rates, missing = price_coverage(snapshot["events"], self.config["prices"], catalog)
+            result = report(snapshot, query, {**self.config, "_catalog": catalog}, rates=rates)
+            result["pricing"].update(sync=sync, models={name: rates[name] or {} for name in sorted(rates)},
+                                     missing_models=sorted(missing))
             result['remotes'] = self.remote_sync.statuses(self.config['remotes'])
             result['collector'] = self.collection_status()
             return result

@@ -3,8 +3,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .pricing import CATALOG, estimate
-from .reader import utc_time
+from .pricing import CATALOG, estimate_at_rate, price_for
+from .log_reader import utc_time
 from .insights import comparison
 
 NUMBERS = ("input", "uncached", "cached", "write", "output", "reasoning", "total")
@@ -49,7 +49,7 @@ def bucket_date(day, grain):
     return day
 
 
-def report(snapshot, query, config, now=None):
+def report(snapshot, query, config, now=None, *, rates=None):
     zone_name = query.get("timezone") or config["timezone"]
     try:
         zone = ZoneInfo(zone_name)
@@ -90,16 +90,19 @@ def report(snapshot, query, config, now=None):
         "accounts": sorted({e["account"] for e in events}),
         "sources": sorted(sources.values(), key=lambda s: s['id']),
     }
+    catalog = config.get("_catalog", CATALOG)
+    if rates is None:
+        rates = {name: price_for(name, config.get("prices"), catalog) for name in options["models"]}
     timeline, projects, sessions, models = (defaultdict(empty) for _ in range(4))
     daily_models = defaultdict(lambda: defaultdict(empty))
     total, today_bucket, week_bucket, month_bucket = empty(), empty(), empty(), empty()
     monday = today - timedelta(days=today.weekday())
     month_start = today.replace(day=1)
-    selected, unknown, dimension_events = [], set(), []
+    first_day, unknown, dimension_events = None, set(), []
     for event in events:
         if any(query.get(k) and query[k] != event[k] for k in ("project", "model", "session", "account", "source")):
             continue
-        e = {**event, **estimate(event, config.get("prices"), config.get("_catalog"))}
+        e = {**event, **estimate_at_rate(event, rates[event["model"]])}
         dimension_events.append(e)
         day = utc_time(e["at"]).astimezone(zone).date()
         if day == today:
@@ -110,7 +113,8 @@ def report(snapshot, query, config, now=None):
             accumulate(month_bucket, e)
         if (start and day < start) or day > end:
             continue
-        selected.append(e)
+        if first_day is None:
+            first_day = day
         if e["cost"] is None:
             unknown.add(e["model"])
         accumulate(total, e)
@@ -132,7 +136,7 @@ def report(snapshot, query, config, now=None):
         m = models[e["model"]]
         m["name"] = e["model"]
         accumulate(m, e)
-    actual_start = start or cutoff_day or (utc_time(selected[0]["at"]).astimezone(zone).date() if selected else end)
+    actual_start = start or cutoff_day or first_day or end
     if cutoff_day:
         actual_start = max(actual_start, cutoff_day)
     if (end - actual_start).days > 3660:
@@ -170,8 +174,8 @@ def report(snapshot, query, config, now=None):
         "usage_start": {"date": config["usage_since"], "timezone": config["timezone"],
                         "at": cutoff.isoformat()} if cutoff else None,
         "range": {"since": actual_start.isoformat(), "until": end.isoformat(), "today": today.isoformat(), "grain": grain},
-        "pricing": {"verified_at": config.get("_catalog", CATALOG)["verified_at"], "source": config.get("_catalog", CATALOG)["source"],
-                    "basis": config.get("_catalog", CATALOG)["basis"], "unknown_models": sorted(unknown),
-                    "models": {**config.get("_catalog", CATALOG)["models"], **config.get("prices", {})},
+        "pricing": {"verified_at": catalog["verified_at"], "source": catalog["source"],
+                    "basis": catalog["basis"], "unknown_models": sorted(unknown),
+                    "models": {**catalog["models"], **config.get("prices", {})},
                     "overrides": sorted(config.get("prices", {}))},
     }

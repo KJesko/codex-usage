@@ -23,11 +23,13 @@ GitHub Actions 在 Ubuntu / Windows、Python 3.10 / 3.12 上运行自动检查�
 
 ```text
 src/codex_usage/
-  reader.py                 日志发现、解析、去重与索引
+  log_reader.py             本机和 SSH 共用的日志发现、文件签名与解析
+  reader.py                 本地 SQLite 索引、跨来源合并与会话去重
+  snapshots.py              缓存记录校验、SSH 增量合并与原子写入
   analytics.py / insights.py 聚合、周期对比与增长归因
   pricing.py / prices.json   API 等价成本与价格快照
   account.py / quota_*.py    账号额度、历史、重置与提醒
-  remote.py                 SSH 同步
+  remote.py                 SSH 传输、同步调度与状态
   app.py / desktop.py       本地 HTTP 服务与桌面入口
   static/                   中英双语前端
 tests/                      Python 与 JavaScript 测试
@@ -36,6 +38,8 @@ packaging/                  桌面入口、依赖与 Windows 打包配置
 docs/                       使用文档、更新日志与发布检查
 .github/                    自动检查、贡献指南与安全政策
 ```
+
+SSH 采集脚本由 `log_reader.py`、请求数据和 `remote_collector.txt` 拼接而成。共享解析器只依赖 Python 标准库，桌面打包时由 `packaging/CodexUsage.spec` 保留脚本源码。运行 `python -m unittest discover -s tests -p test_remote.py` 可以在临时目录用合成日志验证完整脚本、增量合并和故障恢复，无需 SSH 连接或 HTTP 服务。
 
 欢迎通过 [Issues](https://github.com/KJesko/codex-usage/issues) 报告问题或提交 Pull Request。复现信息和测试数据请先脱敏，具体流程见 [贡献指南](../.github/CONTRIBUTING.md)。
 

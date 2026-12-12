@@ -123,6 +123,11 @@ class PriceSync:
                 "busy":self.busy, "interval_seconds":INTERVAL,
                 "next_check":(self.saved.get("last_check") or self.clock())+INTERVAL}
 
+    def snapshot(self):
+        """Read prices and their update status under the same lock."""
+        with self.lock:
+            return self.catalog(), self.status()
+
     def persist(self):
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(self.saved, ensure_ascii=False), encoding="utf-8")
